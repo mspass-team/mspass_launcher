@@ -510,7 +510,7 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         # do not trap error of no worker nodes and no workers
         # assigned to primary - assume constructor traps that condition.
         if self.primary_node_workers > 0:
-            # we have to launch this container differently soo
+            # we have to launch this container differently so
             # we have to prepare a somewhat different run line
             # could not make this work with worker_arg unless we used
             # shell=True.   In that case we build a command line instead of

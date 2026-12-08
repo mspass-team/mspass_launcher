@@ -13,6 +13,10 @@ primary_node_workers: 8
 # set subnet name for the cluster you are using
 cluster_subnet_name:  quartz.uits.iu.edu
 db_startup_delay:  10   # number of seconds to pause after launching MongoDB
+# set this true if job needs utilize access tokens for earthscope_sdk
+# when true the run script will require the special env variable 
+# OAUTH2__REFRESH_TOKEN to be set
+require_earthscope_sdk True 
 # These are hpc specific parameters
 # Note auto means the launcher can usually derive them from the job 
 # scheduler (currently only slurm is know to work).  

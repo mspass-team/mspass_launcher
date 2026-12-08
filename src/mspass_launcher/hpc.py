@@ -14,9 +14,13 @@ interactive_session method can be used to print an output from
 launching the jupyter server that has comparable functionality to
 the original shell scripts used for launching mspass.
 """
+import os
 from abc import ABC, abstractmethod
 import yaml
 import subprocess
+from collections.abc import Iterable
+import tempfile
+import threading
 
 # import mock_subprocess as subprocess
 import copy
@@ -209,6 +213,27 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         else:
             self.verbose = False
         super().__init__(configuration_file)
+        # if require_earthscope_sdk is set True we fetch the access token 
+        # using the stock method recommended by Earthscope using ES_OAUTH2__REFRESH_TOKEN
+        # abort if that env value is not set
+        if self.yaml_dict["require_earthscope_sdk"]:
+            if "ES_OAUTH2__REFRESH_TOKEN" in os.environ:
+                self.es_token = os.environ["ES_OAUTH2__REFRESH_TOKEN"]
+            else:
+                # create a more helpful message than just catching a 
+                # KeyError from trying to use os.environ with the magic
+                # ES_OAUTH2__REFRESH_TOKEN.   Still throw a KeyError but this 
+                # will be more helpful
+                message = message0 + 'Required environment variable ES_OAUTH2__REFRESH_TOKEN is not defined\n'
+                message += 'HPCClusterLauncher.yaml file read has_earthscope_sdk set True\n'
+                message += 'When that is enabled, the variable ES_OAUTH2__REFRESH_TOKEN must be set\n'
+                message += 'Use the command `es user get-refresh-token` in your job script or shell initialization (e.g. .bashrc)\n'
+                message += 'to set ES_OAUTH2__REFRESH_TOKEN with the value returned by that command\n'
+                message += 'If you do not need access to Earthscope S3 data that is not set require_earthscope_sdk false'
+                raise KeyError(message)
+        else:
+            self.es_token = None
+            
         # The base class constructor creates this image of the yaml
         # file.  It only extracts common attributes.  Here we
         # translate that external representation to attributes needed
@@ -263,7 +288,6 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
                 )
                 hostlist = comout.stdout.split()
 
-                print("Debug: hostlist returned by scontrol=",hostlist)
                 if len(hostlist) <= 1:
                     if self.primary_node_workers == 0:
                         message = message0
@@ -406,6 +430,9 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         )
         envlist += ",MSPASS_SCHEDULER={}".format(self.task_scheduler)
         envlist += ",MSPASS_SCHEDULER_ADDRESS={}".format(self.primary_node)
+        if self.es_token is not None:
+            s = f",ES_OAUTH2__REFRESH_TOKEN={self.es_token}"
+            envlist += s
         runline.append(envlist)
         runline.append(self.container)
         # We have to use this lower level function in subprocess
@@ -427,6 +454,7 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         # note this implementation doesn't handle shrarding
         runline = self._initialize_container_runargs()
         runline.append(self.container_env_flag)
+        # note the database instance does not need to know self.es_token
         envlist = "MSPASS_ROLE=db,"
         envlist += "MSPASS_WORK_DIR={},".format(self.working_directory)
         envlist += "MSPASS_DB_DIR={}".format(self.database_directory)
@@ -482,7 +510,7 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         # do not trap error of no worker nodes and no workers
         # assigned to primary - assume constructor traps that condition.
         if self.primary_node_workers > 0:
-            # we have to launch this container differently soo
+            # we have to launch this container differently so
             # we have to prepare a somewhat different run line
             # could not make this work with worker_arg unless we used
             # shell=True.   In that case we build a command line instead of
@@ -499,6 +527,12 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
             # envlist += "MSPASS_SCHEDULER_ADDRESS={}".format(self.scheduler_host)
             envlist += "MSPASS_SCHEDULER_ADDRESS={},".format(self.scheduler_host)
             envlist += "MSPASS_DB_ADDRESS={},".format(self.database_host)
+            # this position makes the run line look weird but the null logic 
+            # complicates the code if we put it at the start or end because of 
+            # the comma separators in the list
+            if self.es_token is not None:
+                s = f"ES_OAUTH2__REFRESH_TOKEN={self.es_token},"
+                envlist += s
             envlist += 'MSPASS_WORKER_ARG="--nworkers={} --nthreads 1"'.format(
                 self.primary_node_workers
             )
@@ -617,100 +651,149 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         if self.verbose:
             print_process_outputs(self.dbserver_process,"MonogDB_server")
 
-    def run(self, pyscript):
-        """
-        Runs pyscript the primary node using this cluster.
 
-        This method runs a python script on the primary node.
-        It always runs in batch mode and assumes a python script
-        s the input.  We need a different method to run jupyter
-        notebooks.  Blocks until the script exits.
-        """
-        # this can be made more elaborate.  Here I just run
-        # a script
-        print("Trying to run python script file=", pyscript)
-        if self.verbose:
-            print("Status of services running when this job was launched")
-            self.status(verbose=True)
-            print("/////////////////////////")
-            print("Starting run process")
-        runline = []
-        # I am going to hard code this for now
-        runline.append("apptainer")
-        runline.append("run")
-        crarg = self.container_run_args.split()
-        for arg in crarg:
-            runline.append(arg)
-        runline.append("--env")
-        envlist = "MSPASS_ROLE=frontend"
-        envlist += ",MSPASS_WORK_DIR={}".format(self.working_directory)
-        envlist += ",MSPASS_DB_ADDRESS={}".format(self.database_host)
-        envlist += ",MSPASS_SCHEDULER_ADDRESS={}".format(self.scheduler_host)
-        envlist += ",PYTHONUNBUFFERED=1"  # Force unbuffered Python output
-        runline.append(envlist)
-        runline.append(self.container)
-        runline.append("--batch")
-        runline.append(pyscript)
-        print("running script file= ", pyscript)
 
-        # Use exactly two threads for real-time output
-        process = subprocess.Popen(
-            runline, 
-            stdout=subprocess.PIPE, 
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,  # Line buffered
-            universal_newlines=True
-        )
+    def run(self, py_script_or_list):
+        """
+        Run one or more scripts on the primary node.
         
-        import threading
+        Batch scripts with slurm would normally instantiate an instance 
+        of this class then run this method. The method is best used with 
+        a single run script that defines the entire workflow.  Note it 
+        must be a python script not a jupyter notebook.  If you debug 
+        your workflow using jupyer and want to run a production version in 
+        batch use the nbconvert function of the jupyter command to convert 
+        the notebook to a script. 
         
-        # Use threading.Event to coordinate thread stopping
-        stop_flag = threading.Event()
-        
-        def stdout_reader():
-            """Thread 1: Handle stdout output"""
-            try:
-                while not stop_flag.is_set():
-                    line = process.stdout.readline()
-                    if line:
-                        print(line.rstrip(), flush=True)
-                    else:
-                        break
-            except Exception as e:
-                print(f"[THREAD ERROR] stdout_reader: {e}")
-        
-        def stderr_reader():
-            """Thread 2: Handle stderr output"""
-            try:
-                while not stop_flag.is_set():
-                    line = process.stderr.readline()
-                    if line:
-                        print(f"[ERROR] {line.rstrip()}", flush=True)
-                    else:
-                        break
-            except Exception as e:
-                print(f"[THREAD ERROR] stderr_reader: {e}")
-        
-        # Create exactly two threads
-        stdout_thread = threading.Thread(target=stdout_reader, name="stdout_reader")
-        stderr_thread = threading.Thread(target=stderr_reader, name="stderr_reader")
-        
-        # Start both threads
-        stdout_thread.start()
-        stderr_thread.start()
-        
-        # Wait for process to complete
-        process.wait()
-        
-        # Signal threads to stop
-        stop_flag.set()
-        
-        # Wait for both threads to finish (with timeout)
-        stdout_thread.join(timeout=5)
-        stderr_thread.join(timeout=5)
-        
-        print("=== Job completed with exit code:", process.returncode, "===")
+        If your workflow consists of multiple scripts run in sequence 
+        run this method with those scripts in the order they are to be 
+        run.  e.g. to run scripts called "partA.py" and "partB.py" 
+        with an instance of this class called `launcher` you would
+        put this line in your job scrip:  `launcher.run("partA.py","partB.py"])`
+    
+        WARNING:  in the current implementation you should not call the 
+        run (this) method more than once on an instance of the class.  
+        The list of scripts option is a workaround for that problem.  
+        We have not yet found a way to keep the run script from causing 
+        the database server to exit when the run method returns. Conquently 
+        at present when this method completes the database server will no 
+        longer be accessible to any other mspass service because the 
+        database server exits.
+    
+        :param py_script_or_list:  name or list of names of python scripts to run.
+        :type py_script_or_list:   Can be either (a) a string or single path like
+          object or (b) a list of strings defining python script file names or 
+          a list of path like objects.   Note "pathlike" means the concept 
+          defined by os.PathLike.
+        """
+        if isinstance(py_script_or_list, (str, bytes, os.PathLike)):
+            script_list = [os.fspath(py_script_or_list)]
+        elif isinstance(py_script_or_list, Iterable):
+            script_list = [os.fspath(s) if isinstance(s, os.PathLike) else s for s in py_script_or_list]
+        else:
+            message = 'HPCClusterLauncher.run: arg0 is incorrect type\n'
+            message += 'Must be a string defining a single script or an iterable list of paths or strings that resolve to a path\n'
+            message += f'Actual type of arg0={type(py_script_or_list)}'
+            raise TypeError(message)
+    
+        if not script_list:
+            raise ValueError("HPCClusterLauncher.run: script_list cannot be empty")
+    
+        # If multiple scripts are given, wrap them so they execute in a single container invocation
+        temp_runner = None
+        if len(script_list) == 1:
+            target_script = script_list[0]
+        else:
+            fd, temp_runner = tempfile.mkstemp(
+                prefix="mspass_batch_", suffix=".py", dir=self.working_directory
+            )
+            with os.fdopen(fd, "w") as f:
+                f.write("import runpy\n")
+                for s in script_list:
+                    f.write(f"print('Running script file=', {s!r}, flush=True)\n")
+                    f.write(f"runpy.run_path({s!r}, run_name='__main__')\n")
+            target_script = temp_runner
+    
+        try:
+            if self.verbose:
+                print("Status of services running when this job was launched")
+                self.status(verbose=True)
+                print("/////////////////////////")
+                print("Starting run process")
+    
+            runline = ["apptainer", "run"]
+            runline.extend(self.container_run_args.split())
+            runline.append("--env")
+    
+            envlist = (
+                f"MSPASS_ROLE=frontend"
+                f",MSPASS_WORK_DIR={self.working_directory}"
+                f",MSPASS_DB_ADDRESS={self.database_host}"
+                f",MSPASS_SCHEDULER_ADDRESS={self.scheduler_host}"
+                f",PYTHONUNBUFFERED=1"
+            )
+            if self.es_token is not None:
+                envlist += f",ES_OAUTH2__REFRESH_TOKEN={self.es_token}"
+    
+            runline.append(envlist)
+            runline.append(self.container)
+            runline.append("--batch")
+            runline.append(target_script)
+    
+            print("running script(s)= ", script_list, flush=True)
+            print("Full runline:")
+            print(runline)
+    
+            process = subprocess.Popen(
+                runline,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                universal_newlines=True,
+            )
+    
+            stop_flag = threading.Event()
+    
+            def stdout_reader():
+                try:
+                    while not stop_flag.is_set():
+                        line = process.stdout.readline()
+                        if line:
+                            print(line.rstrip(), flush=True)
+                        else:
+                            break
+                except Exception as e:
+                    print(f"[THREAD ERROR] stdout_reader: {e}")
+    
+            def stderr_reader():
+                try:
+                    while not stop_flag.is_set():
+                        line = process.stderr.readline()
+                        if line:
+                            print(f"[ERROR] {line.rstrip()}", flush=True)
+                        else:
+                            break
+                except Exception as e:
+                    print(f"[THREAD ERROR] stderr_reader: {e}")
+    
+            stdout_thread = threading.Thread(target=stdout_reader, name="stdout_reader")
+            stderr_thread = threading.Thread(target=stderr_reader, name="stderr_reader")
+    
+            stdout_thread.start()
+            stderr_thread.start()
+    
+            process.wait()
+    
+            stop_flag.set()
+            stdout_thread.join(timeout=5)
+            stderr_thread.join(timeout=5)
+    
+            print("=== Job completed with exit code:", process.returncode, "===")
+            return process.returncode
+        finally:
+            if temp_runner and os.path.exists(temp_runner):
+                os.remove(temp_runner)
 
     def interactive_session(self):
         """
@@ -723,8 +806,11 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         print("Use cut-and-paste of url printed below to connect")
         runline = self._initialize_container_runargs()
         runline.append("--env")
-        envlist = "MSPASS_ROLE=frontend,"
-        envlist += "MSPASS_WORK_DIR={}".format(self.working_directory)
+        envlist = "MSPASS_ROLE=frontend"
+        envlist += ",MSPASS_WORK_DIR={}".format(self.working_directory)
+        if self.es_token is not None:
+            s = f",ES_OAUTH2__REFRESH_TOKEN={self.es_token}"
+            envlist += s
         runline.append(envlist)
         runline.append(self.container)
         self.jupyter_process = subprocess.Popen(
@@ -891,23 +977,26 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         # apptainer mthod for setting environment variables loaded
         # in contaer
         arglist.append('--env')
-        envlist = 'MSPASS_ROLE=worker,'
-        envlist += 'MSPASS_WORK_DIR={},'.format(self.working_directory)
-        envlist += 'MSPASS_SCHEDULER_ADDRESS={},'.format(self.scheduler_host)
+        envlist = 'MSPASS_ROLE=worker'
+        envlist += ',MSPASS_WORK_DIR={}'.format(self.working_directory)
+        envlist += ',MSPASS_SCHEDULER_ADDRESS={}'.format(self.scheduler_host)
         # testing only - removed comma
-        envlist += 'MSPASS_DB_ADDRESS={},'.format(self.database_host)
+        envlist += ',MSPASS_DB_ADDRESS={}'.format(self.database_host)
         #envlist += 'MSPASS_DB_ADDRESS={},'.format(self.database_host)
         #envlist += 'MSPASS_WORKER_ARG='--nworkers={} --nthreads 1''.format(
         #    self.workers_per_node
         #)
         # trying this to split up worker_arg
-        envlist += 'MSPASS_WORKER_ARG="'
+        envlist += ',MSPASS_WORKER_ARG="'
         envlist += '--nworkers={} '.format(self.workers_per_node)
         envlist += '--nthreads=1"'
         if self.worker_memory_limit:
             # need leading comma here as this one is optional
             # if left trailing the last it would be a syntax error
             envlist += ",MSPASS_DASK_WORKER_MEMORY_LIMIT={}".format(self.worker_memory_limit)    
+        if self.es_token is not None:
+            s = f",ES_OAUTH2__REFRESH_TOKEN={self.es_token}"
+            envlist += s
         arglist.append(envlist)
         arglist.append(self.container)
         return arglist

@@ -5,7 +5,7 @@ This file containa a main program that creates and uses a GUI for
 launching and controlling MsPASS in a desktop environment.
 
 Usage:
-    mspass [-f configfile]
+    mspass-desktop [-f configfile]
 
 where configfile is an alternative configuration file for the launcher and
 GUI.   The default uses one found in the default $MSPASSHOME/data/yaml

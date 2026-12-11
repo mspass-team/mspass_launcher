@@ -21,6 +21,7 @@ import subprocess
 from collections.abc import Iterable
 import tempfile
 import threading
+import shutil
 
 # import mock_subprocess as subprocess
 import copy
@@ -213,26 +214,7 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         else:
             self.verbose = False
         super().__init__(configuration_file)
-        # if require_earthscope_sdk is set True we fetch the access token 
-        # using the stock method recommended by Earthscope using ES_OAUTH2__REFRESH_TOKEN
-        # abort if that env value is not set
-        if self.yaml_dict["require_earthscope_sdk"]:
-            if "ES_OAUTH2__REFRESH_TOKEN" in os.environ:
-                self.es_token = os.environ["ES_OAUTH2__REFRESH_TOKEN"]
-            else:
-                # create a more helpful message than just catching a 
-                # KeyError from trying to use os.environ with the magic
-                # ES_OAUTH2__REFRESH_TOKEN.   Still throw a KeyError but this 
-                # will be more helpful
-                message = message0 + 'Required environment variable ES_OAUTH2__REFRESH_TOKEN is not defined\n'
-                message += 'HPCClusterLauncher.yaml file read has_earthscope_sdk set True\n'
-                message += 'When that is enabled, the variable ES_OAUTH2__REFRESH_TOKEN must be set\n'
-                message += 'Use the command `es user get-refresh-token` in your job script or shell initialization (e.g. .bashrc)\n'
-                message += 'to set ES_OAUTH2__REFRESH_TOKEN with the value returned by that command\n'
-                message += 'If you do not need access to Earthscope S3 data that is not set require_earthscope_sdk false'
-                raise KeyError(message)
-        else:
-            self.es_token = None
+        
             
         # The base class constructor creates this image of the yaml
         # file.  It only extracts common attributes.  Here we
@@ -258,6 +240,27 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
             message += "Illegal value for mpi_implementation={}\n".format(self.mpi_implementation)
             message += "Must be one of:  " + str(acceptable_implementations)
             raise ValueError(message)
+        # if require_earthscope_sdk is set True we fetch the access token 
+        # using the stock method recommended by Earthscope using ES_OAUTH2__REFRESH_TOKEN
+        # abort if that env value is not set
+        if self.yaml_dict["require_earthscope_sdk"]:
+            if "ES_OAUTH2__REFRESH_TOKEN" in os.environ:
+                raw_token = os.environ.pop("ES_OAUTH2__REFRESH_TOKEN").strip()
+                self.es_access_token = self._exchange_earthscope_token(raw_token)
+            else:
+                # create a more helpful message than just catching a 
+                # KeyError from trying to use os.environ with the magic
+                # ES_OAUTH2__REFRESH_TOKEN.   Still throw a KeyError but this 
+                # will be more helpful
+                message = message0 + 'Required environment variable ES_OAUTH2__REFRESH_TOKEN is not defined\n'
+                message += 'HPCClusterLauncher.yaml file read has_earthscope_sdk set True\n'
+                message += 'When that is enabled, the variable ES_OAUTH2__REFRESH_TOKEN must be set\n'
+                message += 'Use the command `es user get-refresh-token` in your job script or shell initialization (e.g. .bashrc)\n'
+                message += 'to set ES_OAUTH2__REFRESH_TOKEN with the value returned by that command\n'
+                message += 'If you do not need access to Earthscope S3 data that is not set require_earthscope_sdk false'
+                raise KeyError(message)
+        else:
+            self.es_access_token = None
 
         # This last complex block sets hostnames that
         # define the MsPASS frameworK;  database, scheduler, workers, and primary
@@ -430,8 +433,8 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         )
         envlist += ",MSPASS_SCHEDULER={}".format(self.task_scheduler)
         envlist += ",MSPASS_SCHEDULER_ADDRESS={}".format(self.primary_node)
-        if self.es_token is not None:
-            s = f",ES_OAUTH2__REFRESH_TOKEN={self.es_token}"
+        if self.es_access_token is not None:
+            s = f",ES_OAUTH2__ACCESS_TOKEN={self.es_access_token}"
             envlist += s
         runline.append(envlist)
         runline.append(self.container)
@@ -454,7 +457,7 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         # note this implementation doesn't handle shrarding
         runline = self._initialize_container_runargs()
         runline.append(self.container_env_flag)
-        # note the database instance does not need to know self.es_token
+        # note the database instance does not need to know self.es_access_token
         envlist = "MSPASS_ROLE=db,"
         envlist += "MSPASS_WORK_DIR={},".format(self.working_directory)
         envlist += "MSPASS_DB_DIR={}".format(self.database_directory)
@@ -530,8 +533,8 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
             # this position makes the run line look weird but the null logic 
             # complicates the code if we put it at the start or end because of 
             # the comma separators in the list
-            if self.es_token is not None:
-                s = f"ES_OAUTH2__REFRESH_TOKEN={self.es_token},"
+            if self.es_access_token is not None:
+                s = f"ES_OAUTH2__ACCESS_TOKEN={self.es_access_token},"
                 envlist += s
             envlist += 'MSPASS_WORKER_ARG="--nworkers={} --nthreads 1"'.format(
                 self.primary_node_workers
@@ -732,8 +735,8 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
                 f",MSPASS_SCHEDULER_ADDRESS={self.scheduler_host}"
                 f",PYTHONUNBUFFERED=1"
             )
-            if self.es_token is not None:
-                envlist += f",ES_OAUTH2__REFRESH_TOKEN={self.es_token}"
+            if self.es_access_token is not None:
+                envlist += f",ES_OAUTH2__ACCESS_TOKEN={self.es_access_token}"
     
             runline.append(envlist)
             runline.append(self.container)
@@ -808,8 +811,8 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
         runline.append("--env")
         envlist = "MSPASS_ROLE=frontend"
         envlist += ",MSPASS_WORK_DIR={}".format(self.working_directory)
-        if self.es_token is not None:
-            s = f",ES_OAUTH2__REFRESH_TOKEN={self.es_token}"
+        if self.es_access_token is not None:
+            s = f",ES_OAUTH2__ACCESS_TOKEN={self.es_access_token}"
             envlist += s
         runline.append(envlist)
         runline.append(self.container)
@@ -994,9 +997,75 @@ class HPCClusterLauncher(BasicMsPASSLauncher):
             # need leading comma here as this one is optional
             # if left trailing the last it would be a syntax error
             envlist += ",MSPASS_DASK_WORKER_MEMORY_LIMIT={}".format(self.worker_memory_limit)    
-        if self.es_token is not None:
-            s = f",ES_OAUTH2__REFRESH_TOKEN={self.es_token}"
+        if self.es_access_token is not None:
+            s = f",ES_OAUTH2__ACCESS_TOKEN={self.es_access_token}"
             envlist += s
         arglist.append(envlist)
         arglist.append(self.container)
         return arglist
+    def _exchange_earthscope_token(self, raw_refresh_token: str) -> str:
+        """
+        Helper function written by Gemini to handle exchange of the 
+        semi immortal refresh token.   It does without requiring the 
+        home directory to be mounted on the container by creating a 
+        temporary directory to cache the token.   This is needed to 
+        make sure when multiple containers are launched by this class
+        that they all get valid tokens.   Earlier approaches encountered 
+        an issue that each launch would "rotate" the token on each 
+        launch and only the first one to launch would be able to run,  
+        This helper is used in launchers for each container to avoid 
+        that problem.
+        """
+        temp_es_home = tempfile.mkdtemp(prefix=".es_auth_", dir=self.working_directory)
+        rotated_tokens_dest = os.path.join(self.working_directory, ".es_tokens.json")
+
+        py_snippet = (
+            "from earthscope_sdk import EarthScopeClient; "
+            "c = EarthScopeClient(); "
+            # Trigger token exchange / read current access token
+            "tok = c.ctx.auth_flow.access_token; "
+            "print('ACCESS_TOKEN=' + tok); "
+            "print('TOKENS_FILE=' + str(c.ctx.settings.tokens_file)); "
+            "c.close()"
+        )
+
+        runline = self._initialize_container_runargs()
+        runline.append(self.container_env_flag)
+        runline.append(
+            f"HOME={temp_es_home},ES_OAUTH2__REFRESH_TOKEN={raw_refresh_token.strip()}"
+        )
+        runline.append(self.container)
+        runline.extend(["python3", "-c", py_snippet])
+
+        clean_env = os.environ.copy()
+        clean_env.pop("ES_OAUTH2__REFRESH_TOKEN", None)
+
+        try:
+            res = subprocess.run(
+                runline,
+                capture_output=True,
+                text=True,
+                env=clean_env,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"HPCClusterLauncher: EarthScope token exchange failed:\n{res.stderr}"
+                )
+
+            access_token = None
+            for line in res.stdout.splitlines():
+                if line.startswith("ACCESS_TOKEN="):
+                    access_token = line.split("=", 1)[1].strip()
+                elif line.startswith("TOKENS_FILE="):
+                    tfile = line.split("=", 1)[1].strip()
+                    if os.path.isfile(tfile):
+                        shutil.copy2(tfile, rotated_tokens_dest)
+                        os.chmod(rotated_tokens_dest, 0o600)
+        finally:
+            shutil.rmtree(temp_es_home, ignore_errors=True)
+
+        if not access_token:
+            raise RuntimeError(
+                "HPCClusterLauncher: EarthScope token exchange returned empty access_token"
+            )
+        return access_token
